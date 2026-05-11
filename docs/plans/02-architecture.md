@@ -1,306 +1,119 @@
 # 总体架构与模块划分
 
-## 1. 总体设计原则
+## 固定术语
 
-Hava 的核心原则是：
+| 禁止使用 | 统一使用 |
+|---|---|
+| bean | component |
+| controller | handler |
+| getBean | `retrieveComponent` |
+| BeanDefinition | `ComponentDefination` |
 
-- `Application` 只负责启动，不承担复杂业务逻辑
-- `ApplicationContext` 是唯一容器核心，负责 orchestrate 全部生命周期
-- 其余模块尽量围绕容器工作，而不是各自独立启动
-- HTTP 层只是容器中的一个基础设施模块
+当前计划直接沿用现有命名，不在本轮计划里再造一套新名词。
 
-## 2. 推荐包结构
+## 模块原则
+
+- `Application` 只负责启动
+- `ApplicationContext` 是唯一容器核心
+- HTTP 层只是接入层
+- AOP、事件、过滤链都挂在容器主链上
+- 所有 component 一律 singleton
+
+## 当前包结构
 
 ```text
 com.lubover
 ├── core
 │   ├── annotation
+│   ├── scanner
 │   ├── application
-│   ├── bean
-│   ├── scan
-│   ├── inject
-│   └── config
-├── aop
-│   ├── annotation
-│   ├── interceptor
-│   └── proxy
-├── event
-├── pipeline
-├── web
-│   ├── annotation
-│   ├── server
-│   ├── route
-│   ├── handler
-│   └── adapter
-└── demo
+│   ├── aop
+│   ├── instantiator
+│   └── component
+└── web
 ```
 
-说明：
+后续扩展可以加 `aop`、`event`、`pipeline`，但前提是先把 `core` 主链做实。
 
-- `core` 放最基础的容器能力
-- `aop`、`event`、`pipeline`、`web` 都依赖 `core`
-- `demo` 是用户应用，不应该反向被框架核心依赖
-
-## 3. 核心模块职责
-
-### 3.1 `core.annotation`
-
-建议先实现这些注解：
-
-- `@Component`
-- `@Service`
-- `@Controller`
-- `@Autowired`
-- `@ConfigurationProperties`
-- `@HavaApplication`
-
-这些注解负责给容器提供元信息。
-
-### 3.2 `core.bean`
-
-核心对象：
-
-- `BeanDefinition`
-- `BeanReference`
-- `BeanCreationException`
-
-`BeanDefinition` 是容器内部的“bean 元数据快照”，后续扫描、创建、注入都围绕它进行。
-
-### 3.3 `core.application`
-
-核心对象：
+## 核心对象
 
 - `Application`
 - `ApplicationContext`
-- `ApplicationArguments`
+- `ComponentDefination`
+- `ComponentType`
+- `@Component`
+- `@Service`
+- `@Handler`
+- `@Autowired`
 
-职责：
+## 现有函数复用规则
 
-- 接收启动类
-- 确定扫描根包
-- 初始化环境
-- 刷新容器
-- 启动 WebServer
+### `Scanner`
 
-### 3.4 `core.scan`
+- `Scanner` 必须是接口
+- `ApplicationContext` 负责注册 scanner
+- 默认至少注册两个 scanner：`ComponentScanner`、`AdvisorScanner`
+- scanner 的职责是“扫描并收集内容”，不是做实例化
 
-核心对象：
+### `ComponentScanner`
 
-- `ClassPathScanner`
-- `ComponentCandidateResolver`
+- 负责把 component 类转成 `ComponentDefination`
+- 注册到 `definations`
 
-职责：
+### `AdvisorScanner`
 
-- 扫描 base package 下的 class
-- 判断哪些 class 应注册为 bean
-- 提取注解信息，转成 `BeanDefinition`
+- 负责在扫描阶段收集所有 aspect
+- 负责把切面类和切面方法解析成 advisor 元数据
+- 不在扫描阶段直接创建代理
 
-### 3.5 `core.inject`
+### `scanClasses(String basePackage)`
 
-核心对象：
+- 只负责把 base package 下的 class 全部找出来
+- 不负责业务语义判断
+- 后续由注册到 `ApplicationContext` 的 scanner 分别处理
 
-- `DependencyInjector`
-- `DependencyResolver`
+### `registerDeinations(List<Class<?>> componentClasses)`
 
-职责：
+- 为每个候选类创建 `ComponentDefination`
+- 注册到 `definations`
+- 不在这里实例化
 
-- 找出带 `@Autowired` 的字段
-- 根据字段类型从容器中获取依赖
-- 通过反射注入
+### `instantiateComponents()`
 
-### 3.6 `core.config`
+- 启动阶段一次性完成所有 singleton component 的创建
+- 先 infra component，再用户 component
+- 不允许把未创建实例拖到运行期
 
-核心对象：
+### `retrieveComponent(Class<?> clazz)`
 
-- `Environment`
-- `PropertiesLoader`
-- `YamlLoader`
-- `ConfigurationBinder`
+- 优先从 `singletons` 读取
+- 在启动期可用于递归补齐依赖
+- 启动完成后只应返回已存在实例
 
-职责：
+### `createInfra(ComponentDefination defination)`
 
-- 读取配置文件
-- 平铺 key-value
-- 将前缀配置绑定到对象字段
+- 创建框架自己的 infra component
+- 也必须进入 `singletons`
 
-### 3.7 `aop`
+### `createSingleton(ComponentDefination defination)`
 
-核心对象：
+- 创建用户 component
+- 只允许构造函数注入
+- 创建完成后写入 `singletons`
 
-- `MethodInterceptor`
-- `MethodInvocation`
-- `ProxyFactory`
-- `Advisor`
+### `tryProxy(ComponentDefination defination)`
 
-职责：
+- 作为 AOP 挂点保留
+- 不要独立出第二套实例化流程
+- 只负责决定是否代理和调用代理创建器
+- 不负责执行完整拦截链
 
-- 判断 bean 是否需要增强
-- 生成 JDK 动态代理
-- 执行拦截器链
-
-### 3.8 `event`
-
-核心对象：
-
-- `ApplicationEvent`
-- `ApplicationListener<T>`
-- `EventListenerRegistry`
-- `SimpleEventPublisher`
-
-职责：
-
-- 注册监听器
-- 发布事件
-- 广播给匹配类型的监听器
-
-### 3.9 `pipeline`
-
-核心对象：
-
-- `FilterChain<T>`
-- `Filter<T>`
-- `PipelineContext`
-
-职责：
-
-- 提供函数式扩展点
-- 体现“可组合能力”
-- 可用于 Web 请求预处理、审计上下文组装等
-
-### 3.10 `web`
-
-核心对象：
-
-- `WebServer`
-- `Router`
-- `RouteDefinition`
-- `HandlerMethod`
-- `RequestAdapter`
-- `ResponseWriter`
-
-职责：
-
-- 启动 JDK `HttpServer`
-- 注册路由
-- 将请求分发给 Controller
-- 将返回值转换成 HTTP 响应
-
-## 4. 推荐核心类图
-
-```mermaid
-classDiagram
-    class Application {
-        +run(Class primarySource, String[] args) ApplicationContext
-    }
-
-    class ApplicationContext {
-        -Map~String, BeanDefinition~ beanDefinitions
-        -Map~String, Object~ singletonObjects
-        -Set~String~ beansCurrentlyInCreation
-        -Environment environment
-        +refresh()
-        +getBean(Class type) Object
-        +getBean(String name) Object
-        +registerBeanDefinition(BeanDefinition definition)
-    }
-
-    class BeanDefinition {
-        +String beanName
-        +Class beanClass
-        +boolean singleton
-        +String configPrefix
-    }
-
-    class ClassPathScanner {
-        +scan(String basePackage) List~Class~
-    }
-
-    class DependencyInjector {
-        +injectFields(Object bean, ApplicationContext context)
-    }
-
-    class ProxyFactory {
-        +wrapIfNecessary(Object bean, BeanDefinition definition, ApplicationContext context) Object
-    }
-
-    class SimpleEventPublisher {
-        +publish(ApplicationEvent event)
-    }
-
-    class WebServer {
-        +start(ApplicationContext context)
-    }
-
-    class Router {
-        +registerRoutes(ApplicationContext context)
-        +dispatch(HavaRequest request, HavaResponse response)
-    }
-
-    Application --> ApplicationContext
-    ApplicationContext --> ClassPathScanner
-    ApplicationContext --> DependencyInjector
-    ApplicationContext --> ProxyFactory
-    ApplicationContext --> SimpleEventPublisher
-    ApplicationContext --> WebServer
-    WebServer --> Router
-```
-
-## 5. 启动时序图
-
-```mermaid
-sequenceDiagram
-    participant Main
-    participant Application
-    participant Context as ApplicationContext
-    participant Scanner as ClassPathScanner
-    participant Web as WebServer
-
-    Main->>Application: run(App.class, args)
-    Application->>Context: new ApplicationContext(primarySource, args)
-    Application->>Context: refresh()
-    Context->>Scanner: scan(basePackage)
-    Scanner-->>Context: component classes
-    Context->>Context: register BeanDefinition
-    Context->>Context: instantiate singleton beans
-    Context->>Context: inject dependencies
-    Context->>Context: wrap proxies if necessary
-    Context->>Context: register listeners and routes
-    Context->>Web: start()
-    Web-->>Application: server started
-```
-
-## 6. 建议的依赖方向
-
-只允许下面的依赖方向：
+## 依赖方向
 
 - `web -> core`
 - `aop -> core`
 - `event -> core`
 - `pipeline -> core`
-- `demo -> web/core/aop/event/pipeline`
+- `demo -> core/web/aop/event/pipeline`
 
-不要让：
-
-- `core` 依赖 `web`
-- `core` 依赖 `demo`
-- `event` 反向依赖 `web`
-
-否则容器会被 HTTP 绑死，不利于答辩时说明“框架核心是通用容器”。
-
-## 7. 当前代码的调整建议
-
-当前仓库里已经有：
-
-- `Application`
-- `ApplicationContext`
-- `ComponentDefination`
-
-建议尽快做两件事：
-
-1. 把 `ComponentDefination` 更名为 `BeanDefinition`
-2. 把 `ApplicationContext` 从“只放 Map 的类”提升为真正的启动核心
-
-原因：
-
-- `BeanDefinition` 是更标准也更容易讲清楚的名字
-- 后续所有模块都会围绕 `ApplicationContext` 展开，早期命名越稳，后面越不容易重构混乱
+不要让 `core` 反向依赖 demo 或 web 业务代码。
